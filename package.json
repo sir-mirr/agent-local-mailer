@@ -20,7 +20,8 @@
     "compile:all": "bun run compile:darwin-arm64 && bun run compile:darwin-x64 && bun run compile:linux-arm64 && bun run compile:linux-x64",
     "demo:sim": "bun run demo/simulate_agents.ts",
     "demo:10mb": "bun run demo/test_10mb_payload.ts",
-    "test": "bun test"
+    "test": "bun test ./test",
+    "test:legacy-characterization": "bun test test/legacy-delivery-characterization.test.ts"
   },
   "keywords": [
     "ai-agents",

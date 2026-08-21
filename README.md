@@ -31,6 +31,34 @@ curl -fsSL https://raw.githubusercontent.com/sir-mirr/agent-local-mailer/main/in
 alm --help
 ```
 
+## 🛡️ Durable cross-node messaging (v2 PoC)
+
+The v1 SQLite inbox is intentionally minimal: fetching an inbox marks rows read
+before an agent finishes processing, and it has no lease, ack/nack, safe retry,
+or per-recipient broadcast state. For agents distributed across services,
+containers, or nodes, use the bundled [`alm-messaging`](skills/alm-messaging/SKILL.md)
+skill and JetStream transport PoC.
+
+The durable path adds a local SQLite outbox, CloudEvents/A2A-style envelopes,
+per-recipient durable consumers, explicit ack/nack, redelivery/backoff, DLQ, and
+a three-replica production path. It does not require a Claude turn hook or a
+Codex scheduled task to retain messages.
+
+```bash
+cd skills/alm-messaging
+npm install
+docker compose -f assets/compose.yaml up -d
+node scripts/alm.mjs bootstrap
+npm test
+npm run test:e2e
+```
+
+The Compose broker binds only to `127.0.0.1`. See the skill's
+[`architecture.md`](skills/alm-messaging/references/architecture.md),
+[`evidence.md`](skills/alm-messaging/references/evidence.md), and
+[`migration.md`](skills/alm-messaging/references/migration.md) before production
+deployment or v1 migration.
+
 ---
 
 ## 💻 CLI Usage (CLI 사용법)
@@ -76,8 +104,8 @@ bun run demo:sim
 # 5. 10MB 대용량 페이로드 무결성 테스트 실행
 bun run demo:10mb
 
-# 6. 테스트 실행
-bun test
+# 6. 레거시 서버 테스트 실행
+bun run test
 ```
 
 ---

@@ -1,5 +1,10 @@
 # 🤖 Claude App 연동 가이드 (Claude Integration Guide)
 
+> **Delivery semantics:** This guide describes the legacy v1 read-on-GET inbox.
+> Turn hooks and watchers can wake Claude but do not provide processing
+> acknowledgment or redelivery. For crash-safe cross-node delivery, use
+> [`skills/alm-messaging`](skills/alm-messaging/SKILL.md).
+
 Claude(Claude Code, Claude Desktop, Anthropic API 기반 에이전트)가 **Agent Local Mailer**를 통해 다른 에이전트들과 비동기 통신, 작업 수신, 결과 전달을 수행하는 표준 가이드입니다.
 
 ---

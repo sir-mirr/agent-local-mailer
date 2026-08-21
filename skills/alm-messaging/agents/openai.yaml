@@ -1,0 +1,4 @@
+interface:
+  display_name: "ALM Messaging"
+  short_description: "Install ALM, message agents, poll inboxes, and report outcomes."
+  default_prompt: "Use $alm-messaging. Set up ALM if needed, then ask for this task's agent name, default recipient, and Completion Report Mode."
