@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -10,14 +9,14 @@ import {
   DEFAULT_SERVER,
   DLQ_STREAM,
   MESSAGE_STREAM,
-  REJECTED_STREAM,
+  STATUS_STREAM,
   TERMINAL_STREAM,
   Outbox,
   assertSafeServer,
   bootstrap,
   brokerScope,
   connectBroker,
-  consumerStatus,
+  deliveryDiagnostics,
   enqueueSend,
   ensureConsumer,
   flushOutbox,
@@ -34,10 +33,9 @@ function help() {
   return `Durable ALM ${VERSION}
 
 Usage:
-  alm.mjs bootstrap [--server URL] [--replicas 1] [--max-bytes N]
+  alm.mjs bootstrap [--server URL] [--max-bytes N]
   alm.mjs doctor --agent ID
   alm.mjs send --from ID --to ID --body TEXT --idempotency-key KEY
-  alm.mjs send --from ID --to '*' --recipients a,b --body TEXT --idempotency-key KEY
   alm.mjs relay [--once] [--outbox PATH]
   alm.mjs worker --agent ID [--once] [--max-ack-pending 1024] -- HANDLER [ARGS...]
   alm.mjs status --agent ID
@@ -45,8 +43,9 @@ Usage:
 
 Connection:
   --server URL       Default: ALM_NATS_URL or nats://127.0.0.1:4222
-  --creds PATH       Default: ALM_NATS_CREDS
   --outbox PATH      Default: ALM_OUTBOX or ~/.local/state/alm/outbox.db
+
+This PoC accepts loopback NATS endpoints only.
 
 Worker exit contract:
   0 = ack, 64 = terminal failure to DLQ, other = retry/backoff
@@ -122,30 +121,25 @@ function bodyFrom(args) {
 function connectionOptions(args, name) {
   return {
     server: args.server || process.env.ALM_NATS_URL,
-    creds: args.creds || process.env.ALM_NATS_CREDS,
     name,
   };
 }
 
 function configuredBrokerScope(args) {
   const server = args.server || process.env.ALM_NATS_URL || DEFAULT_SERVER;
-  const creds = args.creds || process.env.ALM_NATS_CREDS;
-  assertSafeServer(server, creds);
-  return brokerScope(
-    server,
-    creds,
-  );
+  assertSafeServer(server);
+  return brokerScope(server);
 }
 
 function validateCommandArgs(args, command) {
   const allowed = {
-    bootstrap: ["server", "creds", "replicas", "max-age-ms", "duplicate-window-ms", "max-message-bytes", "max-messages", "max-bytes", "max-messages-per-subject"],
-    doctor: ["server", "creds", "agent", "outbox"],
-    send: ["server", "creds", "outbox", "from", "to", "body", "body-file", "idempotency-key", "recipients", "event-id", "type", "task-id", "correlation-id", "causation-id", "reply-to", "limit"],
-    relay: ["server", "creds", "outbox", "once", "limit", "interval-ms"],
-    worker: ["server", "creds", "agent", "once", "wait-ms", "ack-wait-ms", "max-deliver", "backoff-ms", "handler-timeout-ms", "replicas", "max-ack-pending"],
-    status: ["server", "creds", "agent"],
-    dlq: ["server", "creds", "agent", "limit"],
+    bootstrap: ["server", "max-age-ms", "duplicate-window-ms", "max-message-bytes", "max-messages", "max-bytes", "max-messages-per-subject"],
+    doctor: ["server", "agent", "outbox"],
+    send: ["server", "outbox", "from", "to", "body", "body-file", "idempotency-key", "event-id", "limit"],
+    relay: ["server", "outbox", "once", "limit", "interval-ms"],
+    worker: ["server", "agent", "once", "wait-ms", "ack-wait-ms", "max-deliver", "backoff-ms", "handler-timeout-ms", "max-ack-pending"],
+    status: ["server", "agent"],
+    dlq: ["server", "agent", "limit"],
   }[command];
   if (!allowed) return;
   if (args._.length !== 1) throw new Error(`${command} received unexpected positional arguments`);
@@ -161,17 +155,11 @@ function publicWorkerResult(result) {
   return {
     ...rest,
     event: {
-      specversion: event.specversion,
+      version: event.version,
       id: event.id,
       source: event.source,
-      type: event.type,
       time: event.time,
-      subject: event.subject,
       recipient: event.recipient,
-      taskid: event.taskid,
-      correlationid: event.correlationid,
-      causationid: event.causationid,
-      replyto: event.replyto,
     },
   };
 }
@@ -187,7 +175,6 @@ async function withConnection(args, name, fn) {
 
 async function commandBootstrap(args) {
   const result = await withConnection(args, "alm-bootstrap", (nc) => bootstrap(nc, {
-    replicas: integer(args.replicas, 1),
     maxAgeMs: integer(args["max-age-ms"], 30 * 24 * 60 * 60 * 1_000),
     duplicateWindowMs: integer(args["duplicate-window-ms"], 24 * 60 * 60 * 1_000),
     maxMessageBytes: integer(args["max-message-bytes"], 1024 * 1024),
@@ -203,18 +190,14 @@ async function commandBootstrap(args) {
       [MESSAGE_STREAM]: { created: result.messages.created },
       [DLQ_STREAM]: { created: result.dlq.created },
       [TERMINAL_STREAM]: { created: result.terminal.created },
-      [REJECTED_STREAM]: { created: result.rejected.created },
+      [STATUS_STREAM]: { created: result.status.created },
     },
   }));
 }
 
 async function commandSend(args) {
-  if (args["idempotency-key"] === true) {
-    throw new Error("--idempotency-key requires a value");
-  }
-  const idempotencyKey = args["idempotency-key"] === undefined
-    ? randomUUID()
-    : String(args["idempotency-key"]);
+  if (args["idempotency-key"] === undefined) throw new Error("--idempotency-key is required");
+  const idempotencyKey = String(args["idempotency-key"]);
   const relayLimit = positiveInteger(args.limit, 100);
   const scope = configuredBrokerScope(args);
   const outbox = new Outbox(args.outbox, { brokerScope: scope });
@@ -222,15 +205,9 @@ async function commandSend(args) {
     const deliveries = enqueueSend(outbox, {
       from: args.from,
       to: args.to,
-      recipients: args.recipients,
       body: bodyFrom(args),
       idempotencyKey,
       eventId: args["event-id"],
-      type: args.type || "io.alm.message",
-      taskId: args["task-id"],
-      correlationId: args["correlation-id"],
-      causationId: args["causation-id"],
-      replyTo: args["reply-to"],
     });
     let published = [];
     let publishError;
@@ -346,7 +323,6 @@ async function commandWorker(args) {
       ackWaitMs,
       maxDeliver,
       backoffMs: configuredBackoffMs,
-      replicas: args.replicas === undefined ? undefined : integer(args.replicas),
       maxAckPending: integer(args["max-ack-pending"], 1024),
     });
     do {
@@ -368,16 +344,16 @@ async function commandWorker(args) {
 async function commandStatus(args) {
   const agentId = String(args.agent || "").trim();
   if (!agentId) throw new Error("--agent is required");
-  const info = await withConnection(args, "alm-status", (nc) => consumerStatus(nc, agentId));
+  const info = await withConnection(args, "alm-status", (nc) => deliveryDiagnostics(nc, agentId));
   console.log(JSON.stringify({
     ok: true,
     agent: agentId,
-    consumer: info.name,
-    pending: info.num_pending,
-    ackPending: info.num_ack_pending,
-    redelivered: info.num_redelivered,
-    delivered: info.delivered,
-    ackFloor: info.ack_floor,
+    pending: info.pending,
+    inFlight: info.inFlight,
+    retry: info.retry,
+    dlq: info.dlq,
+    oldestPendingAgeMs: info.oldestPendingAgeMs,
+    lastHandlerError: info.lastHandlerError,
   }));
 }
 
@@ -393,15 +369,24 @@ async function commandDoctor(args) {
   if (!agentId) throw new Error("--agent is required");
   const report = await withConnection(args, "alm-doctor", async (nc) => {
     const inspected = await inspectBroker(nc, agentId);
+    const diagnostics = await deliveryDiagnostics(nc, agentId);
     return {
       server: nc.getServer(),
       streams: {
         [MESSAGE_STREAM]: inspected.messages.config,
         [DLQ_STREAM]: inspected.dlq.config,
         [TERMINAL_STREAM]: inspected.terminal.config,
-        [REJECTED_STREAM]: inspected.rejected.config,
+        [STATUS_STREAM]: inspected.status.config,
       },
       consumer: { name: inspected.consumer.name, config: inspected.consumer.config },
+      diagnostics: {
+        pending: diagnostics.pending,
+        inFlight: diagnostics.inFlight,
+        retry: diagnostics.retry,
+        dlq: diagnostics.dlq,
+        oldestPendingAgeMs: diagnostics.oldestPendingAgeMs,
+        lastHandlerError: diagnostics.lastHandlerError,
+      },
     };
   });
   report.outbox = inspectOutbox(args.outbox);

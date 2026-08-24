@@ -31,18 +31,6 @@ describe('ALM 1.0 delivery failure characterization', () => {
     expect(afterRestart[0].isRead).toBe(true);
   });
 
-  test('the first broadcast reader changes the shared state seen by another agent', () => {
-    store.sendMessage({ from: 'sender', to: '*', body: 'all agents must process this' });
-
-    const firstDelivery = store.getMessages('agent-a', true);
-    expect(firstDelivery).toHaveLength(1);
-    expect(firstDelivery[0].isRead).toBe(false);
-
-    const secondAgentView = store.getMessages('agent-b', false);
-    expect(secondAgentView).toHaveLength(1);
-    expect(secondAgentView[0].isRead).toBe(true);
-  });
-
   test('retrying the same logical send creates duplicate rows', () => {
     const input = { from: 'sender', to: 'worker', body: 'run task once' };
 
@@ -53,11 +41,4 @@ describe('ALM 1.0 delivery failure characterization', () => {
     expect(store.getMessages('worker', false)).toHaveLength(2);
   });
 
-  test('sender recall deletes history after a recipient has observed it', () => {
-    const message = store.sendMessage({ from: 'sender', to: 'worker', body: 'audit me' });
-    expect(store.getMessages('worker', true)).toHaveLength(1);
-
-    expect(store.cancelSentMessage('sender', message.id)).toBe(1);
-    expect(store.getMessages('worker', false)).toHaveLength(0);
-  });
 });

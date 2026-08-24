@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,12 +15,12 @@ import {
   jetstream,
   jetstreamManager,
 } from "@nats-io/jetstream";
-import { connect, credsAuthenticator, nanos } from "@nats-io/transport-node";
+import { connect, nanos } from "@nats-io/transport-node";
 
 export const MESSAGE_STREAM = "ALM_MESSAGES";
 export const DLQ_STREAM = "ALM_DLQ";
 export const TERMINAL_STREAM = "ALM_TERMINAL";
-export const REJECTED_STREAM = "ALM_REJECTED";
+export const STATUS_STREAM = "ALM_STATUS";
 export const DEFAULT_SERVER = "nats://127.0.0.1:4222";
 export const DEFAULT_BACKOFF_MS = Object.freeze([500, 2_000, 10_000, 60_000, 300_000]);
 export const MAX_EVENT_BYTES = 1024 * 1024;
@@ -33,7 +33,6 @@ export const DEFAULT_MAX_MESSAGES = 1_000_000;
 export const DEFAULT_MAX_BYTES = 10 * 1024 * 1024 * 1024;
 export const DEFAULT_MAX_MESSAGES_PER_SUBJECT = 100_000;
 export const MAX_DLQ_INDEX_ENTRIES = 1_000;
-export const TASKKILL_TIMEOUT_MS = 5_000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -70,6 +69,10 @@ export function dlqSubject(agentId) {
   return `alm.v1.dlq.${subjectToken(agentId)}`;
 }
 
+export function statusSubject(agentId) {
+  return `alm.v1.status.${subjectToken(agentId)}`;
+}
+
 export function terminalSubject(event, agentId) {
   return `alm.v1.terminal.${subjectToken(agentId)}.${deliveryIdentity(event, agentId)}`;
 }
@@ -95,19 +98,10 @@ export function requireText(value, label) {
   return value.trim();
 }
 
-export function parseRecipients(to, recipients) {
+export function directRecipient(to) {
   const target = requireText(to, "recipient");
-  if (target !== "*") return [target];
-  const snapshot = String(recipients || "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const unique = [...new Set(snapshot)];
-  if (unique.length === 0) {
-    throw new Error("broadcast requires a finite --recipients agent-a,agent-b snapshot");
-  }
-  if (unique.includes("*")) throw new Error("broadcast recipient snapshot cannot contain '*'");
-  return unique;
+  if (target === "*") throw new Error("broadcast is outside the durable mailer core scope");
+  return target;
 }
 
 export function createEvent({
@@ -115,40 +109,19 @@ export function createEvent({
   from,
   recipient,
   body,
-  type = "io.alm.message",
-  taskId,
-  correlationId,
-  causationId,
-  replyTo,
   time = new Date().toISOString(),
 }) {
   const sender = requireText(from, "sender");
-  const target = requireText(recipient, "recipient");
-  const eventType = requireText(type, "event type");
+  const target = directRecipient(recipient);
   if (body === undefined) throw new Error("body is required");
-  const event = {
-    specversion: "1.0",
+  return {
+    version: 1,
     id: requireText(id, "event ID"),
-    source: `agent://${encodeURIComponent(sender)}`,
-    type: eventType,
+    source: sender,
     time,
-    datacontenttype: "application/json",
-    subject: taskId || `message/${id}`,
     recipient: target,
-    data: typeof body === "string" ? { body } : body,
+    body,
   };
-  if (taskId) event.taskid = taskId;
-  if (correlationId) event.correlationid = correlationId;
-  if (causationId) event.causationid = causationId;
-  if (replyTo) event.replyto = replyTo;
-  return event;
-}
-
-export function eventSender(event) {
-  const prefix = "agent://";
-  return typeof event?.source === "string" && event.source.startsWith(prefix)
-    ? decodeURIComponent(event.source.slice(prefix.length))
-    : "";
 }
 
 export function stableJson(value) {
@@ -210,12 +183,9 @@ export function deliveryIdentity(event, recipient = event?.recipient) {
     .digest("hex");
 }
 
-export function outboxDeliveryKey(batchKey, recipient, broadcast = false) {
+export function outboxDeliveryKey(batchKey) {
   const key = requireText(batchKey, "batch key");
-  const target = requireText(recipient, "recipient");
-  return broadcast
-    ? `broadcast:${key}:${subjectToken(target)}`
-    : `direct:${key}`;
+  return `direct:${key}`;
 }
 
 export function outboxBatchKey(sender, batchKey) {
@@ -264,70 +234,10 @@ export class Outbox {
         value TEXT NOT NULL
       );
     `));
-    const columns = this.db.prepare("PRAGMA table_info(outbox)").all().map((column) => column.name);
-    if (!columns.includes("batch_key")) {
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        const lockedColumns = this.db.prepare("PRAGMA table_info(outbox)").all().map((column) => column.name);
-        if (!lockedColumns.includes("batch_key")) {
-          this.db.exec("ALTER TABLE outbox ADD COLUMN batch_key TEXT");
-          const legacyRows = this.db
-            .prepare("SELECT rowid, idempotency_key FROM outbox ORDER BY rowid")
-            .all();
-          this.db.exec("UPDATE outbox SET batch_key = idempotency_key WHERE batch_key IS NULL");
-          const migrationPrefix = `__alm_migration__${randomUUID()}:`;
-          this.db
-            .prepare("UPDATE outbox SET idempotency_key = ? || rowid")
-            .run(migrationPrefix);
-          const rename = this.db.prepare("UPDATE outbox SET idempotency_key = ? WHERE rowid = ?");
-          for (const row of legacyRows) rename.run(`direct:${row.idempotency_key}`, row.rowid);
-        }
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        this.db.close();
-        throw error;
-      }
-    }
-    const namespace = this.db
-      .prepare("SELECT value FROM outbox_metadata WHERE key = 'key_namespace'")
-      .get()?.value;
-    if (namespace !== "sender-v1") {
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        const currentNamespace = this.db
-          .prepare("SELECT value FROM outbox_metadata WHERE key = 'key_namespace'")
-          .get()?.value;
-        if (currentNamespace !== "sender-v1") {
-          const rows = this.db.prepare(`
-            SELECT rowid, idempotency_key, batch_key, recipient, payload
-            FROM outbox ORDER BY rowid
-          `).all();
-          const migrationPrefix = `__alm_sender_migration__${randomUUID()}:`;
-          this.db.prepare("UPDATE outbox SET idempotency_key = ? || rowid").run(migrationPrefix);
-          const rename = this.db.prepare(`
-            UPDATE outbox SET idempotency_key = ?, batch_key = ? WHERE rowid = ?
-          `);
-          for (const row of rows) {
-            const event = JSON.parse(row.payload);
-            const sender = eventSender(event);
-            if (!sender) throw new Error("cannot migrate outbox row without an agent sender");
-            const scopedBatch = outboxBatchKey(sender, row.batch_key);
-            const broadcast = String(row.idempotency_key).startsWith("broadcast:");
-            rename.run(outboxDeliveryKey(scopedBatch, row.recipient, broadcast), scopedBatch, row.rowid);
-          }
-          this.db.prepare(`
-            INSERT INTO outbox_metadata (key, value) VALUES ('key_namespace', 'sender-v1')
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-          `).run();
-        }
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        this.db.close();
-        throw error;
-      }
-    }
+    this.db.prepare(`
+      INSERT INTO outbox_metadata (key, value) VALUES ('key_namespace', 'sender-v1')
+      ON CONFLICT(key) DO NOTHING
+    `).run();
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_outbox_batch ON outbox(batch_key, recipient);");
     if (scope !== undefined) {
       try {
@@ -449,15 +359,6 @@ export class Outbox {
       .sort();
   }
 
-  deliveryModesForBatch(batchKey) {
-    const key = requireText(batchKey, "batch key");
-    return [...new Set(this.db
-      .prepare("SELECT idempotency_key FROM outbox WHERE batch_key = ?")
-      .all(key)
-      .map((row) => String(row.idempotency_key).startsWith("broadcast:") ? "broadcast" : "direct"))]
-      .sort();
-  }
-
   close() {
     this.db.close();
   }
@@ -516,14 +417,12 @@ export function inspectOutbox(path = defaultOutboxPath()) {
 
 export async function connectBroker({
   server = process.env.ALM_NATS_URL || DEFAULT_SERVER,
-  creds = process.env.ALM_NATS_CREDS,
   name = "alm-cli",
   timeout = 3_000,
 } = {}) {
   const servers = normalizeServers(server);
-  assertSafeServer(servers, creds);
+  assertSafeServer(servers);
   const options = { servers, name, timeout, maxReconnectAttempts: 2 };
-  if (creds) options.authenticator = credsAuthenticator(readFileSync(resolve(creds)));
   return connect(options);
 }
 
@@ -537,7 +436,6 @@ export function normalizeServers(server) {
 
 export function brokerScope(
   server = process.env.ALM_NATS_URL || DEFAULT_SERVER,
-  creds = process.env.ALM_NATS_CREDS,
 ) {
   const identity = createHash("sha256");
   const endpoints = normalizeServers(server)
@@ -553,42 +451,18 @@ export function brokerScope(
     })
     .sort();
   identity.update(stableJson(endpoints));
-  if (creds) {
-    const contents = readFileSync(resolve(creds), "utf8");
-    const jwt = contents.match(/-----BEGIN NATS USER JWT-----\s*([^\s]+)\s*------END NATS USER JWT------/s)?.[1];
-    let credentialIdentity;
-    if (jwt) {
-      try {
-        const payload = JSON.parse(Buffer.from(jwt.split(".")[1] || "", "base64url").toString("utf8"));
-        const account = payload?.nats?.issuer_account || payload?.issuer_account || payload?.iss;
-        if (typeof account === "string" && account.trim() !== "") {
-          credentialIdentity = `account:${account}`;
-        }
-      } catch {
-        // Invalid credentials will be rejected by the authenticator; retain a
-        // deterministic fallback here so outbox scoping itself never weakens.
-      }
-    }
-    credentialIdentity ||= `credential-sha256:${payloadHash(contents)}`;
-    identity.update("\0credentials\0").update(credentialIdentity);
-  }
   return `sha256:${identity.digest("hex")}`;
 }
 
-export function assertSafeServer(server, creds) {
+export function assertSafeServer(server) {
   const servers = normalizeServers(server);
   for (const raw of servers) {
     const url = new URL(raw.trim());
-    if (!["nats:", "tls:"].includes(url.protocol)) {
+    if (url.protocol !== "nats:") {
       throw new Error(`unsupported NATS endpoint protocol: ${url.protocol}`);
     }
     const loopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(url.hostname);
-    if (!loopback && !creds) {
-      throw new Error(`refusing unauthenticated remote NATS endpoint: ${url.hostname}`);
-    }
-    if (!loopback && url.protocol !== "tls:") {
-      throw new Error(`refusing unencrypted remote NATS endpoint: ${url.protocol}//${url.hostname}`);
-    }
+    if (!loopback) throw new Error(`durable ALM PoC is loopback-only: ${url.hostname}`);
   }
 }
 
@@ -651,7 +525,6 @@ async function ensureStream(jsm, config, { explicitLimitFields = new Set() } = {
 }
 
 export async function bootstrap(nc, {
-  replicas = 1,
   maxAgeMs = 30 * 24 * 60 * 60 * 1_000,
   duplicateWindowMs = 24 * 60 * 60 * 1_000,
   maxMessageBytes = 1024 * 1024,
@@ -659,12 +532,6 @@ export async function bootstrap(nc, {
   maxBytes,
   maxMessagesPerSubject,
 } = {}) {
-  if (!Number.isInteger(Number(replicas)) || Number(replicas) < 1 || Number(replicas) > 5) {
-    throw new Error("replicas must be an integer from 1 to 5");
-  }
-  if (Number(replicas) > 1 && String(nc.info?.cluster || "").trim() === "") {
-    throw new Error("replicas greater than 1 require a clustered NATS server");
-  }
   if (!Number.isInteger(Number(maxMessageBytes)) || Number(maxMessageBytes) < 1) {
     throw new Error("maxMessageBytes must be a positive integer");
   }
@@ -695,7 +562,7 @@ export async function bootstrap(nc, {
   const jsm = await jetstreamManager(nc);
   const common = {
     storage: StorageType.File,
-    num_replicas: Number(replicas),
+    num_replicas: 1,
     max_age: nanos(maxAgeMs),
     max_msg_size: Number(maxMessageBytes) + PUBLISH_HEADER_RESERVE_BYTES,
     ...resolvedLimits,
@@ -734,26 +601,26 @@ export async function bootstrap(nc, {
     retention: RetentionPolicy.Limits,
     duplicate_window: nanos(duplicateWindowMs),
   }, { explicitLimitFields });
-  const rejected = await ensureStream(jsm, {
+  const status = await ensureStream(jsm, {
     ...common,
-    max_msg_size: Number(maxMessageBytes) + PUBLISH_HEADER_RESERVE_BYTES,
+    max_msg_size: 64 * 1024,
     max_msgs_per_subject: 1,
-    name: REJECTED_STREAM,
-    description: "Exact rejected inbox payload bytes for DLQ diagnosis",
-    subjects: ["alm.v1.rejected.*.*"],
+    name: STATUS_STREAM,
+    description: "Latest handler diagnostic state per agent",
+    subjects: ["alm.v1.status.*"],
     retention: RetentionPolicy.Limits,
     duplicate_window: nanos(duplicateWindowMs),
   }, { explicitLimitFields });
-  return { messages, dlq, terminal, rejected };
+  return { messages, dlq, terminal, status };
 }
 
 export async function inspectBroker(nc, agentId) {
   const jsm = await jetstreamManager(nc);
-  const [messages, dlq, terminal, rejected] = await Promise.all([
+  const [messages, dlq, terminal, status] = await Promise.all([
     jsm.streams.info(MESSAGE_STREAM),
     jsm.streams.info(DLQ_STREAM),
     jsm.streams.info(TERMINAL_STREAM),
-    jsm.streams.info(REJECTED_STREAM),
+    jsm.streams.info(STATUS_STREAM),
   ]);
   for (const [info, expected] of [
     [messages, {
@@ -773,10 +640,10 @@ export async function inspectBroker(nc, agentId) {
       subjects: ["alm.v1.terminal.*.*"],
       maxMessageBytes: 64 * 1024,
     }],
-    [rejected, {
+    [status, {
       retention: RetentionPolicy.Limits,
-      subjects: ["alm.v1.rejected.*.*"],
-      maxMessageBytes: MAX_EVENT_BYTES + PUBLISH_HEADER_RESERVE_BYTES,
+      subjects: ["alm.v1.status.*"],
+      maxMessageBytes: 64 * 1024,
     }],
   ]) {
     const subjects = [...(info.config.subjects || [])].sort();
@@ -807,14 +674,13 @@ export async function inspectBroker(nc, agentId) {
   ) {
     throw new Error(`${durable} has incompatible immutable or delivery-semantic settings`);
   }
-  return { messages, dlq, terminal, rejected, consumer };
+  return { messages, dlq, terminal, status, consumer };
 }
 
 export async function ensureConsumer(nc, agentId, {
   ackWaitMs = 30_000,
   maxDeliver = 5,
   backoffMs = DEFAULT_BACKOFF_MS,
-  replicas,
   maxAckPending = DEFAULT_MAX_ACK_PENDING,
 } = {}) {
   if (!Number.isInteger(Number(maxDeliver)) || Number(maxDeliver) < 1) {
@@ -822,12 +688,6 @@ export async function ensureConsumer(nc, agentId, {
   }
   if (!Number.isInteger(Number(ackWaitMs)) || Number(ackWaitMs) < MIN_ACK_DEADLINE_MS) {
     throw new Error(`ackWaitMs must be an integer of at least ${MIN_ACK_DEADLINE_MS}ms`);
-  }
-  if (
-    replicas !== undefined
-    && (!Number.isInteger(Number(replicas)) || Number(replicas) < 1 || Number(replicas) > 5)
-  ) {
-    throw new Error("replicas must be an integer from 1 to 5");
   }
   if (!Number.isInteger(Number(maxAckPending)) || Number(maxAckPending) < 1) {
     throw new Error("maxAckPending must be a positive integer");
@@ -858,7 +718,7 @@ export async function ensureConsumer(nc, agentId, {
     max_deliver: -1,
     max_ack_pending: Number(maxAckPending),
     backoff: backoffMs.slice(0, Number(maxDeliver)).map((value) => nanos(Number(value))),
-    num_replicas: replicas === undefined ? 1 : Number(replicas),
+    num_replicas: 1,
   };
   try {
     const current = await jsm.consumers.info(MESSAGE_STREAM, durable);
@@ -880,12 +740,6 @@ export async function ensureConsumer(nc, agentId, {
     if (stableJson(current.config.backoff || []) !== stableJson(config.backoff)) {
       update.backoff = config.backoff;
     }
-    if (
-      replicas !== undefined
-      && Number(current.config.num_replicas) !== Number(config.num_replicas)
-    ) {
-      update.num_replicas = config.num_replicas;
-    }
     if (Object.keys(update).length > 0) {
       await jsm.consumers.update(MESSAGE_STREAM, durable, update);
     }
@@ -903,7 +757,6 @@ export async function ensureConsumer(nc, agentId, {
         ackWaitMs,
         maxDeliver,
         backoffMs,
-        replicas,
         maxAckPending,
       });
     }
@@ -943,22 +796,14 @@ export async function flushOutbox(nc, outbox, {
 export function enqueueSend(outbox, {
   from,
   to,
-  recipients,
   body,
-  idempotencyKey = randomUUID(),
+  idempotencyKey,
   eventId,
-  type,
-  taskId,
-  correlationId,
-  causationId,
-  replyTo,
 }) {
-  const broadcast = requireText(to, "recipient") === "*";
-  const targets = parseRecipients(to, recipients);
+  const recipient = directRecipient(to);
   const logicalBatchKey = requireText(idempotencyKey, "idempotency key");
   const sender = requireText(from, "sender");
   const batchKey = outboxBatchKey(sender, logicalBatchKey);
-  const subjects = new Map(targets.map((recipient) => [recipient, inboxSubject(recipient)]));
   const requestedEventId = eventId === undefined ? undefined : requireText(eventId, "event ID");
   const resolvedEventId = requestedEventId || `alm-${createHash("sha256")
     .update(`${sender}\0${logicalBatchKey}`)
@@ -966,117 +811,54 @@ export function enqueueSend(outbox, {
     .slice(0, 32)}`;
   return outbox.transaction(() => {
     const existingTargets = outbox.recipientsForBatch(batchKey);
-    if (existingTargets.length > 0) {
-      const requestedMode = broadcast ? "broadcast" : "direct";
-      const existingModes = outbox.deliveryModesForBatch(batchKey);
-      if (existingModes.length !== 1 || existingModes[0] !== requestedMode) {
-        throw new Error(`idempotency key '${logicalBatchKey}' was already used with a different delivery mode`);
-      }
-      const expected = [...targets].sort();
-      if (stableJson(existingTargets) !== stableJson(expected)) {
-        throw new Error(`idempotency key '${logicalBatchKey}' was already used with a different recipient snapshot`);
-      }
+    if (existingTargets.length > 0 && (existingTargets.length !== 1 || existingTargets[0] !== recipient)) {
+      throw new Error(`idempotency key '${logicalBatchKey}' was already used with a different recipient`);
     }
-    return targets.map((recipient) => {
-      const deliveryKey = outboxDeliveryKey(batchKey, recipient, broadcast);
-      const existing = outbox.get(deliveryKey);
-      const existingEvent = existing ? JSON.parse(existing.payload) : undefined;
-      if (requestedEventId && existingEvent && existingEvent.id !== requestedEventId) {
-        throw new Error(`idempotency key '${logicalBatchKey}' was already used with a different event ID`);
-      }
-      const event = createEvent({
-        id: existingEvent?.id || resolvedEventId,
-        from: sender,
-        recipient,
-        body,
-        type,
-        taskId,
-        correlationId,
-        causationId,
-        replyTo,
-        time: existingEvent?.time,
-      });
-      const queued = outbox.enqueue({
-        idempotencyKey: deliveryKey,
-        batchKey,
-        event,
-        subject: subjects.get(recipient),
-      });
-      return { event, deliveryKey, queued };
+    const deliveryKey = outboxDeliveryKey(batchKey);
+    const existing = outbox.get(deliveryKey);
+    const existingEvent = existing ? JSON.parse(existing.payload) : undefined;
+    if (requestedEventId && existingEvent && existingEvent.id !== requestedEventId) {
+      throw new Error(`idempotency key '${logicalBatchKey}' was already used with a different event ID`);
+    }
+    const event = createEvent({
+      id: existingEvent?.id || resolvedEventId,
+      from: sender,
+      recipient,
+      body,
+      time: existingEvent?.time,
     });
+    const queued = outbox.enqueue({
+      idempotencyKey: deliveryKey,
+      batchKey,
+      event,
+      subject: inboxSubject(recipient),
+    });
+    return [{ event, deliveryKey, queued }];
   });
 }
 
 export function parseEvent(data) {
   const event = JSON.parse(decoder.decode(data));
-  const requiredStrings = [event?.id, event?.source, event?.type, event?.recipient];
-  const optionalStrings = [
-    event?.subject,
-    event?.time,
-    event?.taskid,
-    event?.correlationid,
-    event?.causationid,
-    event?.replyto,
-  ];
+  const requiredStrings = [event?.id, event?.source, event?.recipient, event?.time];
   if (
-    event?.specversion !== "1.0"
+    event?.version !== 1
     || requiredStrings.some(
       (value) => typeof value !== "string" || value.trim() === "" || value.includes("\0"),
     )
-    || optionalStrings.some(
-      (value) => value !== undefined && (typeof value !== "string" || value.includes("\0")),
-    )
+    || !("body" in event)
   ) {
-    throw new Error("invalid ALM CloudEvent envelope");
+    throw new Error("invalid ALM message envelope");
   }
   subjectToken(event.recipient);
   stableJson(event);
   return event;
 }
 
-export function waitForChildClose(child, timeoutMs, onTimeout = () => {}) {
-  return new Promise((resolveClose) => {
-    let settled = false;
-    let timer;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      child.removeListener?.("close", onClose);
-      child.removeListener?.("error", onError);
-      resolveClose(result);
-    };
-    const onClose = (code, signal) => finish({ code, signal, timedOut: false });
-    const onError = (error) => finish({ error, timedOut: false });
-    child.once("close", onClose);
-    child.once("error", onError);
-    timer = setTimeout(() => {
-      try { onTimeout(); } catch {}
-      finish({ timedOut: true });
-    }, timeoutMs);
-  });
-}
-
 async function signalHandlerTree(child, signal) {
   if (!child?.pid) return;
   if (process.platform === "win32") {
-    try {
-      const killer = spawn(
-        "taskkill",
-        ["/PID", String(child.pid), "/T", ...(signal === "SIGKILL" ? ["/F"] : [])],
-        { stdio: "ignore", windowsHide: true },
-      );
-      const result = await waitForChildClose(killer, TASKKILL_TIMEOUT_MS, () => {
-        try { killer.kill("SIGKILL"); } catch {}
-      });
-      if (result.error || result.timedOut) {
-        try { child.kill(signal); } catch {}
-      }
-      return;
-    } catch {
-      try { child.kill(signal); } catch {}
-      return;
-    }
+    try { child.kill(signal); } catch {}
+    return;
   }
   try {
     process.kill(-child.pid, signal);
@@ -1159,7 +941,6 @@ export async function runHandler(command, event, deliveryCount, {
         ALM_EVENT_ID: boundedHandlerEnv(event.id),
         ALM_SOURCE: boundedHandlerEnv(event.source),
         ALM_RECIPIENT: event.recipient,
-        ALM_TASK_ID: boundedHandlerEnv(event.taskid),
         ALM_DELIVERY_COUNT: String(deliveryCount),
       },
     });
@@ -1228,27 +1009,6 @@ export async function getTerminalDecision(nc, event, agentId) {
   return decision?.identity === deliveryIdentity(event, agentId) ? decision : null;
 }
 
-export async function persistRejectedPayload(nc, data, agentId, streamSequence) {
-  const bytes = data instanceof Uint8Array ? data : Uint8Array.from(data || []);
-  const hash = createHash("sha256").update(bytes).digest("hex");
-  const agentToken = subjectToken(agentId);
-  const subject = `alm.v1.rejected.${agentToken}.${hash}`;
-  const js = jetstream(nc, { timeout: 5_000 });
-  const ack = await js.publish(subject, bytes, {
-    msgID: `rejected:${agentToken}:${hash}`,
-    timeout: 5_000,
-  });
-  return {
-    stream: REJECTED_STREAM,
-    sequence: ack.seq,
-    subject,
-    sha256: hash,
-    bytes: bytes.byteLength,
-    agentId,
-    originalStreamSequence: streamSequence,
-  };
-}
-
 export async function publishDlq(nc, event, {
   agentId,
   deliveryCount,
@@ -1259,19 +1019,14 @@ export async function publishDlq(nc, event, {
   const jsm = await jetstreamManager(nc);
   const identity = deliveryIdentity(event, agentId);
   const dlq = {
-    specversion: "1.0",
-    id: `dlq-${identity}`,
-    source: "urn:alm:worker",
-    type: "io.alm.delivery.deadletter",
+    version: 1,
+    id: identity,
     time: new Date().toISOString(),
-    datacontenttype: "application/json",
-    subject: `delivery/${identity}`,
     recipient: agentId,
-    data: {
+    failure: {
       reason: String(reason).slice(0, 4_000),
       deliveryCount,
       streamSequence,
-      previousStreamSequence: null,
       original: event,
     },
   };
@@ -1312,6 +1067,48 @@ export async function publishDlq(nc, event, {
   throw new Error(`DLQ index ${indexSubject} remained contended after 10 publish attempts`);
 }
 
+export async function recordHandlerError(nc, agentId, reason) {
+  const state = {
+    version: 1,
+    agentId,
+    lastHandlerError: String(reason).slice(0, 4_000),
+    updatedAt: new Date().toISOString(),
+  };
+  const js = jetstream(nc, { timeout: 5_000 });
+  return js.publish(statusSubject(agentId), encoder.encode(stableJson(state)), {
+    msgID: `status:${subjectToken(agentId)}:${randomUUID()}`,
+    timeout: 5_000,
+  });
+}
+
+export async function deliveryDiagnostics(nc, agentId) {
+  const jsm = await jetstreamManager(nc);
+  const subject = inboxSubject(agentId);
+  const [consumer, inboxInfo, dlqInfo, oldest, lastStatus] = await Promise.all([
+    jsm.consumers.info(MESSAGE_STREAM, consumerName(agentId)).catch((error) => {
+      if (isNotFound(error)) return null;
+      throw error;
+    }),
+    jsm.streams.info(MESSAGE_STREAM, { subjects_filter: subject }),
+    jsm.streams.info(DLQ_STREAM, { subjects_filter: `${dlqSubject(agentId)}.entry.*` }),
+    jsm.direct.getMessage(MESSAGE_STREAM, { seq: 1, next_by_subj: subject }),
+    jsm.direct.getMessage(STATUS_STREAM, { last_by_subj: statusSubject(agentId) }),
+  ]);
+  const dlqCount = Object.values(dlqInfo.state.subjects || {})
+    .reduce((sum, count) => sum + Number(count), 0);
+  const storedForAgent = Number(inboxInfo.state.subjects?.[subject] || 0);
+  const oldestTime = oldest?.time instanceof Date ? oldest.time : undefined;
+  return {
+    pending: consumer ? Number(consumer.num_pending || 0) : storedForAgent,
+    inFlight: consumer ? Number(consumer.num_ack_pending || 0) : 0,
+    retry: consumer ? Number(consumer.num_redelivered || 0) : 0,
+    dlq: dlqCount,
+    oldestPendingAgeMs: oldestTime ? Math.max(0, Date.now() - oldestTime.getTime()) : null,
+    lastHandlerError: lastStatus?.json()?.lastHandlerError || null,
+    consumer,
+  };
+}
+
 async function withLeaseHeartbeat(message, intervalMs, callback) {
   const pulse = () => {
     try {
@@ -1339,7 +1136,7 @@ export async function processOne(nc, consumer, agentId, command, {
   publishDlqFn = publishDlq,
   persistTerminalDecisionFn = persistTerminalDecision,
   getTerminalDecisionFn = getTerminalDecision,
-  persistRejectedPayloadFn = persistRejectedPayload,
+  recordHandlerErrorFn = recordHandlerError,
 } = {}) {
   if (!Number.isInteger(Number(waitMs)) || Number(waitMs) < MIN_PULL_EXPIRES_MS) {
     throw new Error(`waitMs must be an integer of at least ${MIN_PULL_EXPIRES_MS}ms`);
@@ -1356,23 +1153,25 @@ export async function processOne(nc, consumer, agentId, command, {
     try {
       event = parseEvent(message.data);
     } catch (error) {
-      const rawReference = await persistRejectedPayloadFn(
-        nc,
-        message.data,
-        agentId,
-        message.info.streamSequence,
-      );
+      const bytes = message.data instanceof Uint8Array ? message.data : Uint8Array.from(message.data || []);
       await publishDlqFn(nc, {
+        version: 1,
         id: `invalid-${message.info.streamSequence}`,
-        source: "urn:alm:invalid",
-        subject: "invalid-envelope",
-        data: { rawReference },
+        source: "alm-invalid",
+        recipient: agentId,
+        time: new Date().toISOString(),
+        body: {
+          bytes: bytes.byteLength,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          previewBase64: Buffer.from(bytes.subarray(0, 4_096)).toString("base64"),
+        },
       }, {
         agentId,
         deliveryCount,
         reason: error,
         streamSequence: message.info.streamSequence,
       });
+      await recordHandlerErrorFn(nc, agentId, error);
       message.term("invalid ALM envelope");
       return { received: true, outcome: "dlq", error: String(error) };
     }
@@ -1383,6 +1182,7 @@ export async function processOne(nc, consumer, agentId, command, {
         reason: `recipient mismatch: envelope=${event.recipient}, worker=${agentId}`,
         streamSequence: message.info.streamSequence,
       });
+      await recordHandlerErrorFn(nc, agentId, `recipient mismatch: envelope=${event.recipient}, worker=${agentId}`);
       message.term("recipient mismatch");
       return { received: true, outcome: "dlq", event };
     }
@@ -1394,6 +1194,7 @@ export async function processOne(nc, consumer, agentId, command, {
         reason: previousTerminal.reason,
         streamSequence: message.info.streamSequence,
       });
+      await recordHandlerErrorFn(nc, agentId, previousTerminal.reason);
       message.term(String(previousTerminal.reason).slice(0, 500));
       return { received: true, outcome: "dlq", event, deliveryCount, resumedTerminal: true };
     }
@@ -1411,6 +1212,7 @@ export async function processOne(nc, consumer, agentId, command, {
         reason,
         streamSequence: message.info.streamSequence,
       });
+      await recordHandlerErrorFn(nc, agentId, reason);
       message.term(reason);
       return { received: true, outcome: "dlq", event, deliveryCount, error: reason };
     }
@@ -1440,10 +1242,12 @@ export async function processOne(nc, consumer, agentId, command, {
         reason,
         streamSequence: message.info.streamSequence,
       });
+      await recordHandlerErrorFn(nc, agentId, reason);
       message.term(String(reason).slice(0, 500));
       return { received: true, outcome: "dlq", event, deliveryCount, error: String(reason) };
     }
     const retryDelay = backoffMs[Math.min(deliveryCount - 1, backoffMs.length - 1)] || 0;
+    await recordHandlerErrorFn(nc, agentId, reason);
     message.nak(retryDelay);
     return {
       received: true,

@@ -31,18 +31,17 @@ curl -fsSL https://raw.githubusercontent.com/sir-mirr/agent-local-mailer/main/in
 alm --help
 ```
 
-## 🛡️ Durable cross-node messaging (v2 PoC)
+## 🛡️ Durable local processing (focused PoC)
 
 The v1 SQLite inbox is intentionally minimal: fetching an inbox marks rows read
-before an agent finishes processing, and it has no lease, ack/nack, safe retry,
-or per-recipient broadcast state. For agents distributed across services,
-containers, or nodes, use the bundled [`alm-messaging`](skills/alm-messaging/SKILL.md)
-skill and JetStream transport PoC.
+before an agent finishes processing, and it has no lease, ack/nack, or safe
+retry. For work that must remain pending until a handler succeeds, use the
+bundled [`alm-messaging`](skills/alm-messaging/SKILL.md) focused PoC.
 
-The durable path adds a local SQLite outbox, CloudEvents/A2A-style envelopes,
-per-recipient durable consumers, explicit ack/nack, redelivery/backoff, DLQ, and
-a three-replica production path. It does not require a Claude turn hook or a
-Codex scheduled task to retain messages.
+The durable path adds a local SQLite outbox, per-recipient durable consumers,
+explicit ack/nack, redelivery/backoff, a minimal DLQ, and broker-backed
+diagnostics. It executes an arbitrary handler command and does not configure
+Codex or Claude. This PR is loopback-only and does not claim production HA.
 
 ```bash
 cd skills/alm-messaging
@@ -53,11 +52,10 @@ npm test
 npm run test:e2e
 ```
 
-The Compose broker binds only to `127.0.0.1`. See the skill's
+The Compose broker and CLI are restricted to `127.0.0.1`. See the skill's
 [`architecture.md`](skills/alm-messaging/references/architecture.md),
-[`evidence.md`](skills/alm-messaging/references/evidence.md), and
 [`migration.md`](skills/alm-messaging/references/migration.md) before production
-deployment or v1 migration.
+planning or v1 migration; remote production deployment is outside this PR.
 
 ---
 

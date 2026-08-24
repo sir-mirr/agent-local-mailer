@@ -2,7 +2,7 @@
 
 > **Delivery semantics:** This guide describes the legacy v1 read-on-GET inbox.
 > A successful GET is not a processing acknowledgment, and Codex scheduling is
-> only a wake-up mechanism. For crash-safe cross-node delivery, use
+> only a wake-up mechanism. For focused durable local handler delivery, use
 > [`skills/alm-messaging`](skills/alm-messaging/SKILL.md).
 
 OpenAI Codex, Codex CLI, ChatGPT/OpenAI API 기반 에이전트가 **Agent Local Mailer**를 통해 다른 에이전트와 비동기 통신 및 작업을 인계받는 표준 가이드입니다.

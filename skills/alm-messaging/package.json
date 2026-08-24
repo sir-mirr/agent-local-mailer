@@ -7,9 +7,7 @@
   },
   "scripts": {
     "test": "node --test scripts/alm-core.test.mjs",
-    "test:e2e": "node scripts/alm-e2e.mjs",
-    "test:agents:fake": "ALM_AGENT_E2E_MODE=fake node scripts/alm-agent-e2e.mjs",
-    "test:agents": "node scripts/alm-agent-e2e.mjs"
+    "test:e2e": "node scripts/alm-e2e.mjs"
   },
   "dependencies": {
     "@nats-io/jetstream": "3.4.0",

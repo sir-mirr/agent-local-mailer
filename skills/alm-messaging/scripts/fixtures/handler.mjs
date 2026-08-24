@@ -16,11 +16,7 @@ if (logPath) {
     recipient: event.recipient,
     deliveryCount: Number(process.env.ALM_DELIVERY_COUNT || 0),
     mode,
-    type: event.type,
-    taskId: event.taskid,
-    correlationId: event.correlationid,
-    causationId: event.causationid,
-    body: event.data?.body,
+    body: event.body,
   })}\n`);
 }
 

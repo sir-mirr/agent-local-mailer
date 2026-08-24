@@ -2,7 +2,7 @@
 
 > This v1 hook observes and marks inbox rows as read; it is not a durable
 > processing acknowledgment. Use [`../skills/alm-messaging`](../skills/alm-messaging/SKILL.md)
-> for lease/ack, redelivery, outbox, and DLQ semantics across processes or nodes.
+> for loopback durable handler ACK, retry, outbox, and DLQ semantics.
 
 에이전트가 턴(Turn)을 마칠 때마다 공용 메일박스를 확인하여 메시지를 수신하는 규격입니다.
 

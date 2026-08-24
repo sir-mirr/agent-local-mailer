@@ -1,4 +1,4 @@
 interface:
   display_name: "ALM Messaging"
-  short_description: "Install ALM, message agents, poll inboxes, and report outcomes."
-  default_prompt: "Use $alm-messaging. Set up ALM if needed, then ask for this task's agent name, default recipient, and Completion Report Mode."
+  short_description: "Run durable local handler delivery with retry and DLQ."
+  default_prompt: "Use $alm-messaging to run or diagnose durable local agent delivery without configuring a model-specific runtime."
