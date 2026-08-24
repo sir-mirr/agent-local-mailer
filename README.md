@@ -31,6 +31,32 @@ curl -fsSL https://raw.githubusercontent.com/sir-mirr/agent-local-mailer/main/in
 alm --help
 ```
 
+## 🛡️ Durable local processing (focused PoC)
+
+The v1 SQLite inbox is intentionally minimal: fetching an inbox marks rows read
+before an agent finishes processing, and it has no lease, ack/nack, or safe
+retry. For work that must remain pending until a handler succeeds, use the
+bundled [`alm-messaging`](skills/alm-messaging/SKILL.md) focused PoC.
+
+The durable path adds a local SQLite outbox, per-recipient durable consumers,
+explicit ack/nack, redelivery/backoff, a minimal DLQ, and broker-backed
+diagnostics. It executes an arbitrary handler command and does not configure
+Codex or Claude. This PR is loopback-only and does not claim production HA.
+
+```bash
+cd skills/alm-messaging
+npm install
+docker compose -f assets/compose.yaml up -d
+node scripts/alm.mjs bootstrap
+npm test
+npm run test:e2e
+```
+
+The Compose broker and CLI are restricted to `127.0.0.1`. See the skill's
+[`architecture.md`](skills/alm-messaging/references/architecture.md),
+[`migration.md`](skills/alm-messaging/references/migration.md) before production
+planning or v1 migration; remote production deployment is outside this PR.
+
 ---
 
 ## 💻 CLI Usage (CLI 사용법)
@@ -76,8 +102,8 @@ bun run demo:sim
 # 5. 10MB 대용량 페이로드 무결성 테스트 실행
 bun run demo:10mb
 
-# 6. 테스트 실행
-bun test
+# 6. 레거시 서버 테스트 실행
+bun run test
 ```
 
 ---

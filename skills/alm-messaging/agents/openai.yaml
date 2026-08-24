@@ -1,0 +1,4 @@
+interface:
+  display_name: "ALM Messaging"
+  short_description: "Run durable local handler delivery with retry and DLQ."
+  default_prompt: "Use $alm-messaging to run or diagnose durable local agent delivery without configuring a model-specific runtime."

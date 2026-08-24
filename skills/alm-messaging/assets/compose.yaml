@@ -1,0 +1,21 @@
+services:
+  nats:
+    image: nats:2.11-alpine
+    command:
+      - --config
+      - /etc/nats/nats.conf
+    ports:
+      - "127.0.0.1:${ALM_NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${ALM_NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro
+      - alm-jetstream-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8222/healthz"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+
+volumes:
+  alm-jetstream-data:

@@ -1,0 +1,16 @@
+{
+  "name": "alm-messaging-skill",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test scripts/alm-core.test.mjs",
+    "test:e2e": "node scripts/alm-e2e.mjs"
+  },
+  "dependencies": {
+    "@nats-io/jetstream": "3.4.0",
+    "@nats-io/transport-node": "3.4.0"
+  }
+}
