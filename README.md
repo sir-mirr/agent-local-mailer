@@ -131,6 +131,28 @@ async function runAgentTurn(turnNumber: number) {
 | `GET` | `/health` | 서버 상태 확인 (10MB payload limit 표시) |
 | `GET` | `/` | 웹 대시보드 모니터링 |
 
+### 읽기 전용 cursor와 Tasks 보기
+
+대시보드와 진단 도구는 cursor 조회를 사용한다. `limit`은 1~500, 기본값은 100이며 `beforeId`는
+이전 행, `afterId`는 새 행을 이어서 가져온다. `beforeId`와 `afterId`는 함께 사용할 수 없다.
+
+```text
+GET /api/mail?agentId=coder-01&limit=100
+GET /api/mail?agentId=coder-01&limit=100&beforeId=1200
+GET /api/mail?agentId=coder-01&limit=100&afterId=1300
+```
+
+cursor 조회는 항상 읽기 전용이며 `read_at`을 바꾸지 않는다. 기존 cursor 없는 inbox GET의
+read-on-GET 동작은 호환성을 위해 유지된다. 웹 대시보드는 최신 100건만 먼저 표시하고 이전 행은
+요청할 때만 추가하며, 그 100건은 작업 단위가 아니라 내부 페이지 크기다. 상단 unread 통계에는
+heartbeat 같은 telemetry 행도 포함된다.
+
+대시보드의 기본 `Tasks` 보기는 현재 불러온 행을 `THREAD:` 값으로 묶고 최신 `Status:`와
+`Outcome`·`Validation`·`Artifacts`·`Next`를 보여준다. `Messages` 보기와 기존 읽음 필터는 그대로
+남는다. 이는 사람이 terminal report 도착 여부를 빠르게 확인하는 읽기 전용 요약이며, 프로젝트의
+task ledger나 완료 기준을 대신하지 않는다. 오래된 작업까지 보려면 `Load 100 older messages`로
+해당 실행 구간을 불러와야 한다.
+
 ---
 
 ## 📚 Documentation

@@ -40,6 +40,23 @@ describe('HTTP Server API & Client SDK Tests', () => {
     expect(json.service).toBe('agent-local-mailer');
   });
 
+  test('dashboard defaults to THREAD-grouped tasks and keeps raw message controls', async () => {
+    const res = await fetch(`${baseUrl}/`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain("let currentView = 'tasks'");
+    expect(html).toContain('Tasks & Messages');
+    expect(html).toContain("onclick=\"setView('messages', this)\"");
+    expect(html).toContain('Load 100 older messages');
+    expect(html).toContain('function taskGroups(messages)');
+    expect(html).toContain("const thread = fields.THREAD");
+    expect(html).toContain('<b>Outcome</b>');
+    expect(html).toContain('<b>Validation</b>');
+    expect(html).toContain('<b>Artifacts</b>');
+    expect(html).toContain('<b>Next</b>');
+  });
+
   test('AgentLocalClient send, checkInbox, cancelSent lifecycle', async () => {
     const agent1 = new AgentLocalClient({ baseUrl, agentId: 'agent-1' });
     const agent2 = new AgentLocalClient({ baseUrl, agentId: 'agent-2' });
@@ -64,5 +81,28 @@ describe('HTTP Server API & Client SDK Tests', () => {
 
     const empty = await agent2.checkInbox();
     expect(empty.length).toBe(0);
+  });
+
+  test('cursor API returns bounded read-only pages without gaps', async () => {
+    for (let index = 0; index < 105; index += 1) {
+      store.sendMessage({ from: 'api-pager', to: 'api-paged-agent', body: `page-${index}` });
+    }
+
+    const firstRes = await fetch(`${baseUrl}/api/mail?agentId=api-paged-agent&limit=100`);
+    const first = (await firstRes.json()) as any;
+    expect(firstRes.status).toBe(200);
+    expect(first.messages).toHaveLength(100);
+    expect(first.page.hasMore).toBe(true);
+
+    const secondRes = await fetch(
+      `${baseUrl}/api/mail?agentId=api-paged-agent&limit=100&beforeId=${first.page.nextBeforeId}`,
+    );
+    const second = (await secondRes.json()) as any;
+    expect(second.messages).toHaveLength(5);
+    expect(second.page.hasMore).toBe(false);
+    expect(new Set([...first.messages, ...second.messages].map((message: any) => message.id)).size).toBe(105);
+
+    const stats = store.getStats();
+    expect(stats.unread).toBeGreaterThanOrEqual(105);
   });
 });

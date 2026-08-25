@@ -229,6 +229,63 @@ export function getDashboardHtml(): string {
       background: rgba(0, 0, 0, 0.35);
     }
 
+    .task-group {
+      background: rgba(0, 0, 0, 0.25);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 10px;
+    }
+
+    .task-group-header, .task-group-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .task-thread {
+      color: #c7d2fe;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .task-title {
+      margin: 8px 0 10px;
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .task-evidence {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .task-evidence div {
+      min-width: 0;
+      padding: 8px;
+      background: rgba(0, 0, 0, 0.25);
+      border-radius: 6px;
+      overflow-wrap: anywhere;
+    }
+
+    .task-evidence b {
+      display: block;
+      color: var(--text-muted);
+      font-size: 10px;
+      margin-bottom: 3px;
+      text-transform: uppercase;
+    }
+
+    .task-COMPLETE { background: rgba(16,185,129,.16); color:#a7f3d0; border:1px solid rgba(16,185,129,.35); }
+    .task-PARTIAL, .task-IN_PROGRESS { background: rgba(59,130,246,.16); color:#bfdbfe; border:1px solid rgba(59,130,246,.35); }
+    .task-BLOCKED, .task-FAILED { background: rgba(244,63,94,.16); color:#fecdd3; border:1px solid rgba(244,63,94,.35); }
+
     .msg-header {
       display: flex;
       justify-content: space-between;
@@ -400,6 +457,22 @@ export function getDashboardHtml(): string {
       color: #fff;
     }
 
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @media (max-width: 760px) {
+      .task-evidence { grid-template-columns: 1fr; }
+    }
+
     .code-box {
       background: #000;
       border: 1px solid var(--border-color);
@@ -500,7 +573,7 @@ export function getDashboardHtml(): string {
         <div class="stat-val" id="stat-total">0</div>
       </div>
       <div class="stat-box">
-        <div class="stat-label">Unread (미열람)</div>
+        <div class="stat-label">Unread rows (telemetry 포함)</div>
         <div class="stat-val" id="stat-unread" style="color: #fda4af;">0</div>
       </div>
       <div class="stat-box">
@@ -513,21 +586,35 @@ export function getDashboardHtml(): string {
       <!-- Left: Mailbox Stream -->
       <div class="card">
         <div class="card-title">
-          <span>📬 Shared Messages</span>
+          <span>📬 Tasks & Messages</span>
           <div style="display: flex; gap: 8px; align-items: center;">
+            <span id="loaded-count" style="color:var(--text-muted); font-size:11px;">0 loaded</span>
+            <label class="sr-only" for="filter-text">Filter messages</label>
             <input id="filter-text" placeholder="Filter agent or text..." style="width: 160px; padding: 3px 8px; font-size: 11px;" oninput="renderMessages(true)">
           </div>
         </div>
 
-        <div class="filter-tabs">
-          <button class="tab-btn active" onclick="setTab('all', this)">All</button>
-          <button class="tab-btn" onclick="setTab('unread', this)">🔴 Unread (미열람만)</button>
-          <button class="tab-btn" onclick="setTab('read', this)">🟢 Read (열람 완료만)</button>
+        <div class="filter-tabs" role="group" aria-label="Dashboard view">
+          <button class="tab-btn view-tab active" aria-pressed="true" onclick="setView('tasks', this)">Tasks</button>
+          <button class="tab-btn view-tab" aria-pressed="false" onclick="setView('messages', this)">Messages</button>
+          <span id="task-summary" style="margin-left:auto; color:var(--text-muted); font-size:11px;"></span>
+        </div>
+        <p style="color:var(--text-muted);font-size:11px;margin:-7px 0 12px;">
+          Tasks groups loaded rows by THREAD. Load older rows for history; terminal status is evidence, not a task ledger.
+        </p>
+
+        <div id="message-filters" class="filter-tabs" role="group" aria-label="Message status filter" style="display:none;">
+          <button class="tab-btn status-tab active" aria-pressed="true" onclick="setTab('all', this)">All</button>
+          <button class="tab-btn status-tab" aria-pressed="false" onclick="setTab('unread', this)">🔴 Unread</button>
+          <button class="tab-btn status-tab" aria-pressed="false" onclick="setTab('read', this)">🟢 Read</button>
         </div>
 
         <div id="msg-container" onmouseenter="isHovered = true" onmouseleave="isHovered = false">
           Loading messages...
         </div>
+        <button id="load-older" class="btn btn-sec" style="display:none; margin-top:10px;" onclick="loadOlderMessages()">
+          Load 100 older messages
+        </button>
       </div>
 
       <!-- Right: Send & Test Inbox -->
@@ -580,20 +667,23 @@ export function getDashboardHtml(): string {
 
   <script>
     let rawMessages = [];
-    let lastRenderedJson = '';
+    let currentView = 'tasks';
     let currentFilter = 'all';
     let isPaused = false;
     let isHovered = false;
     let pollInterval = null;
+    let latestId = null;
+    let oldestId = null;
+    let hasOlder = false;
+    let initialized = false;
+    let isLoading = false;
 
     async function fetchMessages(forceRender = false) {
-      if (isPaused && !forceRender) return;
+      if ((isPaused && !forceRender) || isLoading) return;
+      isLoading = true;
 
       try {
-        const [msgsRes, statsRes] = await Promise.all([
-          fetch('/api/mail?peek=true').then(r => r.json()),
-          fetch('/api/mail/stats').then(r => r.json()).catch(() => null)
-        ]);
+        const statsRes = await fetch('/api/mail/stats').then(r => r.json()).catch(() => null);
 
         if (statsRes && statsRes.success) {
           document.getElementById('stat-total').textContent = statsRes.stats.total;
@@ -601,30 +691,184 @@ export function getDashboardHtml(): string {
           document.getElementById('stat-read').textContent = statsRes.stats.read;
         }
 
-        if (msgsRes && msgsRes.messages) {
-          const newJson = JSON.stringify(msgsRes.messages);
-          rawMessages = msgsRes.messages;
-
-          if (forceRender || (newJson !== lastRenderedJson && !isHovered)) {
-            lastRenderedJson = newJson;
-            renderMessages(false);
+        if (!initialized) {
+          const page = await fetch('/api/mail?peek=true&limit=100').then(r => r.json());
+          mergeMessages(page.messages || []);
+          hasOlder = Boolean(page.page && page.page.hasMore);
+          initialized = true;
+        } else if (latestId !== null) {
+          let cursor = latestId;
+          let hasMore = true;
+          while (hasMore) {
+            const page = await fetch('/api/mail?peek=true&limit=100&afterId=' + cursor).then(r => r.json());
+            const incoming = page.messages || [];
+            mergeMessages(incoming);
+            if (incoming.length === 0) break;
+            cursor = Math.max(...incoming.map(m => m.id));
+            hasMore = Boolean(page.page && page.page.hasMore);
           }
+        }
+
+        if (forceRender || !isHovered) {
+          renderMessages(false);
         }
       } catch (err) {
         console.error('Fetch error:', err);
+      } finally {
+        isLoading = false;
+      }
+    }
+
+    function mergeMessages(messages) {
+      if (!messages.length) return;
+      const merged = new Map(rawMessages.map(message => [message.id, message]));
+      messages.forEach(message => merged.set(message.id, message));
+      rawMessages = Array.from(merged.values()).sort((a, b) => b.id - a.id);
+      latestId = rawMessages[0].id;
+      oldestId = rawMessages[rawMessages.length - 1].id;
+    }
+
+    async function loadOlderMessages() {
+      if (isLoading || oldestId === null || !hasOlder) return;
+      isLoading = true;
+      try {
+        const page = await fetch('/api/mail?peek=true&limit=100&beforeId=' + oldestId).then(r => r.json());
+        mergeMessages(page.messages || []);
+        hasOlder = Boolean(page.page && page.page.hasMore);
+        renderMessages(true);
+      } catch (err) {
+        console.error('Fetch older error:', err);
+      } finally {
+        isLoading = false;
       }
     }
 
     function setTab(tab, btn) {
       currentFilter = tab;
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      if (btn) btn.classList.add('active');
+      document.querySelectorAll('.status-tab').forEach(b => {
+        b.classList.remove('active');
+        b.setAttribute('aria-pressed', 'false');
+      });
+      if (btn) {
+        btn.classList.add('active');
+        btn.setAttribute('aria-pressed', 'true');
+      }
       renderMessages(true);
+    }
+
+    function setView(view, btn) {
+      currentView = view;
+      document.querySelectorAll('.view-tab').forEach(b => {
+        b.classList.remove('active');
+        b.setAttribute('aria-pressed', 'false');
+      });
+      if (btn) {
+        btn.classList.add('active');
+        btn.setAttribute('aria-pressed', 'true');
+      }
+      document.getElementById('message-filters').style.display = view === 'messages' ? 'flex' : 'none';
+      renderMessages(true);
+    }
+
+    function parseFields(body) {
+      const fields = {};
+      String(body || '').split(/\\r?\\n/).forEach(line => {
+        const separator = line.indexOf(':');
+        if (separator <= 0) return;
+        const key = line.slice(0, separator).trim().toUpperCase();
+        if (!(key in fields)) fields[key] = line.slice(separator + 1).trim();
+      });
+      return fields;
+    }
+
+    function statusFrom(fields) {
+      const explicit = String(fields.STATUS || '').toUpperCase();
+      if (['COMPLETE', 'PARTIAL', 'BLOCKED', 'FAILED'].includes(explicit)) return explicit;
+      const type = String(fields.TYPE || '').toUpperCase();
+      if (type === 'DONE') return 'COMPLETE';
+      if (type === 'BLOCK') return 'BLOCKED';
+      if (type === 'REQ' || type === 'ASK') return 'IN_PROGRESS';
+      return null;
+    }
+
+    function taskGroups(messages) {
+      const groups = new Map();
+      [...messages].sort((a, b) => a.id - b.id).forEach(message => {
+        const fields = parseFields(message.body);
+        const thread = fields.THREAD;
+        if (!thread) return;
+        if (!groups.has(thread)) {
+          groups.set(thread, {
+            thread, task: thread, status: 'IN_PROGRESS', outcome: '-', artifacts: '-', validation: '-', next: '-',
+            participants: new Set(), count: 0, last: message
+          });
+        }
+        const group = groups.get(thread);
+        group.count += 1;
+        group.last = message;
+        group.participants.add(message.from);
+        group.participants.add(message.to);
+        if (fields.TASK) group.task = fields.TASK;
+        const status = statusFrom(fields);
+        if (status) group.status = status;
+        if (fields.OUTCOME) group.outcome = fields.OUTCOME;
+        if (fields.ARTIFACTS) group.artifacts = fields.ARTIFACTS;
+        if (fields.VALIDATION) group.validation = fields.VALIDATION;
+        if (fields.NEXT) group.next = fields.NEXT;
+      });
+      return Array.from(groups.values()).sort((a, b) => b.last.id - a.last.id);
+    }
+
+    function renderTaskGroups(container, filterText) {
+      let groups = taskGroups(rawMessages);
+      if (filterText) {
+        groups = groups.filter(group => [group.thread, group.task, group.status, group.outcome, ...group.participants]
+          .join(' ').toLowerCase().includes(filterText));
+      }
+      const completed = groups.filter(group => group.status === 'COMPLETE').length;
+      const attention = groups.filter(group => ['BLOCKED', 'FAILED'].includes(group.status)).length;
+      const untracked = rawMessages.filter(message => !parseFields(message.body).THREAD).length;
+      document.getElementById('task-summary').textContent = groups.length + ' tasks · ' + completed + ' complete · ' + attention + ' attention';
+      if (!groups.length) {
+        container.innerHTML = '<div style="color:var(--text-muted); text-align:center; padding:30px;">Loaded rows contain no matching THREAD tasks.</div>';
+        return;
+      }
+      container.innerHTML = groups.map(group => {
+        const lastTime = new Date(group.last.createdAt).toLocaleString();
+        return \`
+          <article class="task-group">
+            <div class="task-group-header">
+              <span class="task-thread">\${escapeHtml(group.thread)}</span>
+              <span class="status-badge task-\${escapeHtml(group.status)}">\${escapeHtml(group.status)}</span>
+            </div>
+            <div class="task-title">\${escapeHtml(group.task)}</div>
+            <div class="task-group-meta" style="color:var(--text-muted); font-size:11px;">
+              <span>\${escapeHtml(Array.from(group.participants).join(' · '))}</span>
+              <span>\${group.count} loaded events · latest #\${group.last.id} · \${escapeHtml(lastTime)}</span>
+            </div>
+            <div class="task-evidence">
+              <div><b>Outcome</b>\${escapeHtml(group.outcome)}</div>
+              <div><b>Validation</b>\${escapeHtml(group.validation)}</div>
+              <div><b>Artifacts</b>\${escapeHtml(group.artifacts)}</div>
+              <div><b>Next</b>\${escapeHtml(group.next)}</div>
+            </div>
+          </article>
+        \`;
+      }).join('') + (untracked ? '<div style="color:var(--text-muted);font-size:11px;text-align:center;">' + untracked + ' loaded rows have no THREAD and remain in Messages.</div>' : '');
     }
 
     function renderMessages(force = false) {
       const container = document.getElementById('msg-container');
+      document.getElementById('loaded-count').textContent = rawMessages.length + ' loaded';
+      document.getElementById('load-older').style.display = hasOlder ? 'block' : 'none';
       const filterText = document.getElementById('filter-text').value.toLowerCase().trim();
+
+      if (currentView === 'tasks') {
+        renderTaskGroups(container, filterText);
+        return;
+      }
+
+      document.getElementById('task-summary').textContent = '';
 
       let list = rawMessages;
       if (currentFilter === 'unread') {
